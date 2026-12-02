@@ -31,7 +31,14 @@ enum Mode {
 }
 
 fn main() -> Result<()> {
-    let cfg = config::Config::load(std::env::args().skip(1))?;
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|a| {
+            a.into_string()
+                .map_err(|a| anyhow::anyhow!("non-UTF-8 argument {a:?}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let cfg = config::Config::load(args)?;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
     let (cols, rows) = terminal::size()?;
 
