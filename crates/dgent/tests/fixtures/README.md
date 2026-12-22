@@ -11,3 +11,4 @@ Raw PTY output recorded from real shells (Python `pty.fork`, `TERM=screen-256col
 | `zsh-marks.bin` | `zsh -f -i` | `PS1='%# '`, inject, then as bash |
 | `zsh-plain.bin` | `zsh -f -i` | `PS1='%# '`, then as bash, no inject |
 | `ssh-nested.bin` | `bash --norc -i` | inject, `ssh -tt localhost`, `ls /nonexistent`, `true`, inject (remote), `false`, `exit`, `ssh nohost.invalid`, `exit` |
+| `bash-wrap.bin`, `zsh-wrap.bin` | as the `plain` files | in a 20-column terminal: `ls /nonexistent-directory-name-that-wraps/twice`, `echo aaaaaaaaaaaaa  bbb`, `ls foo-nope`, inject, the same three again |
