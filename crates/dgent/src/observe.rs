@@ -125,6 +125,10 @@ pub struct Observer {
     /// Stream offset where `buf`'s last line starts.
     line_start: u64,
     cr: bool,
+    /// The pending CR follows a full row of typed input, so it wraps instead of overwriting.
+    wrap: bool,
+    /// Where the current screen row of the input line starts in `buf`.
+    row: usize,
     mark: Mark,
     cmd: String,
     guess: Guess,
@@ -191,7 +195,11 @@ impl Observer {
             (Parse::Esc, b'P' | b'_' | b'^' | b'X') => self.esc = Parse::Str(false),
             (Parse::Esc | Parse::EscInter, 0x20..=0x2f) => self.esc = Parse::EscInter,
             (Parse::Esc | Parse::EscInter, _) => self.esc = Parse::Ground,
-            (Parse::Csi, 0x40..=0x7e) => self.esc = Parse::Ground,
+            (Parse::Csi, 0x40..=0x7e) => {
+                // CR then cursor-right is the line editor moving around, not a wrap.
+                self.wrap &= b != b'C';
+                self.esc = Parse::Ground;
+            }
             (Parse::Csi, _) => {}
             (Parse::Str(osc), 0x07) => {
                 let osc = *osc;
@@ -239,24 +247,38 @@ impl Observer {
                 }
                 self.line_start = self.pos + 1;
             }
-            b'\r' => self.cr = true,
+            b'\r' => {
+                self.cr = true;
+                // bash and zsh send " \r" once typed input fills a row. A row that is only
+                // that space is zsh redrawing the first cell after a wrap.
+                self.wrap =
+                    self.at_input() && self.buf.ends_with(b" ") && self.buf.len() > self.row + 1;
+            }
             0x08 => {
                 while let Some(c) = self.buf.pop() {
                     if c & 0xc0 != 0x80 {
                         break;
                     }
                 }
+                self.row = self.row.min(self.buf.len());
             }
             b'\t' | 0x20.. if b != 0x7f => {
                 if std::mem::take(&mut self.cr) {
-                    // CR then text overwrites the line (progress bars, zsh's PROMPT_SP).
-                    let start = self
-                        .buf
-                        .iter()
-                        .rposition(|&c| c == b'\n')
-                        .map_or(0, |i| i + 1);
-                    self.buf.truncate(start);
-                    self.line_start = self.pos;
+                    if self.wrap {
+                        self.buf.pop();
+                        self.row = self.buf.len();
+                    } else if self.at_input() {
+                        self.buf.truncate(self.row);
+                    } else {
+                        // CR then text overwrites the line (progress bars, zsh's PROMPT_SP).
+                        let start = self
+                            .buf
+                            .iter()
+                            .rposition(|&c| c == b'\n')
+                            .map_or(0, |i| i + 1);
+                        self.buf.truncate(start);
+                        self.line_start = self.pos;
+                    }
                 }
                 self.buf.push(b);
                 if self.buf.len() > 2 * OUTPUT_CAP {
@@ -264,6 +286,15 @@ impl Observer {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// On the line being typed, before Enter.
+    fn at_input(&self) -> bool {
+        match self.mark {
+            // Without a `C` mark, output lands here too, after the first newline.
+            Mark::Input { .. } => !self.buf.contains(&b'\n'),
+            _ => self.guess == Guess::Prompt,
         }
     }
 
@@ -286,6 +317,7 @@ impl Observer {
                     start: self.pos + 1,
                 };
                 self.buf.clear();
+                self.row = 0;
             }
             Some("C") => {
                 self.cmd = text_of(&self.buf).trim().to_string();
@@ -335,6 +367,9 @@ impl Observer {
         }
         if !looks_like_prompt(&last_line(&self.buf)) {
             return;
+        }
+        if self.guess != Guess::Prompt {
+            self.row = 0;
         }
         match std::mem::replace(&mut self.guess, Guess::Prompt) {
             Guess::Prompt => self.guess = Guess::Prompt,
@@ -496,6 +531,28 @@ mod tests {
                 s("false", None, false),
             ]
         );
+    }
+
+    #[test]
+    fn commands_that_wrap_are_reported_whole() {
+        let long = "ls /nonexistent-directory-name-that-wraps/twice";
+        let spaces = "echo aaaaaaaaaaaaa  bbb"; // wraps between the two spaces
+        for name in ["bash-wrap", "zsh-wrap"] {
+            let mut got = summary(name);
+            got.retain(|(cmd, ..)| !cmd.starts_with("PS1="));
+            assert_eq!(
+                got,
+                [
+                    s(long, None, true),
+                    s(spaces, None, false),
+                    s("ls foo-nope", None, true),
+                    s(long, Some(2), true),
+                    s(spaces, Some(0), false),
+                    s("ls foo-nope", Some(2), true),
+                ],
+                "{name}"
+            );
+        }
     }
 
     #[test]
